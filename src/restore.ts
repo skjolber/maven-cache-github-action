@@ -440,7 +440,7 @@ async function run(): Promise<void> {
                         }
                         utils.setCacheRestoreOutput(Restore.Partial);
 
-                        maven.prepareCleanup();
+                        await maven.prepareCleanup();
                     }
                 }
             } catch (err: unknown) {

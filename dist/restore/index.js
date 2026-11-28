@@ -88655,7 +88655,7 @@ function run() {
                                 core.saveState(constants_1.State.UploadChunkSize, uploadChunkSize ? uploadChunkSize : -1);
                             }
                             utils.setCacheRestoreOutput(constants_1.Restore.Partial);
-                            maven.prepareCleanup();
+                            yield maven.prepareCleanup();
                         }
                     }
                 }
@@ -88957,7 +88957,7 @@ var __asyncValues = (this && this.__asyncValues) || function (o) {
     function settle(resolve, reject, d, v) { Promise.resolve(v).then(function(v) { resolve({ value: v, done: d }); }, reject); }
 };
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.findFiles = exports.restoreWrapperCache = exports.saveWrapperCache = exports.getFileHash = exports.performCleanup = exports.removeResolutionAttempts = exports.prepareCleanup = exports.downloadCacheHttpClient = void 0;
+exports.findFiles = exports.restoreWrapperCache = exports.saveWrapperCache = exports.getFileHash = exports.performCleanup = exports.removeResolutionAttempts = exports.prepareCleanup = exports.isZipFile = exports.downloadCacheHttpClient = void 0;
 const cache = __importStar(__nccwpck_require__(7799));
 const core = __importStar(__nccwpck_require__(2186));
 const crypto = __importStar(__nccwpck_require__(6113));
@@ -88974,18 +88974,54 @@ const constants_2 = __nccwpck_require__(8593);
 const requestUtils_1 = __nccwpck_require__(8547);
 function downloadCacheHttpClient(archiveLocation, archivePath) {
     return __awaiter(this, void 0, void 0, function* () {
-        const writeStream = fs.createWriteStream(archivePath);
         const httpClient = new http_client_1.HttpClient("actions/cache");
         const downloadResponse = yield (0, requestUtils_1.retryHttpClientResponse)("downloadCache", () => __awaiter(this, void 0, void 0, function* () { return httpClient.get(archiveLocation); }));
+        const statusCode = downloadResponse.message.statusCode;
+        if (statusCode !== 200) {
+            // the body is an error page, not the file
+            downloadResponse.message.resume();
+            throw new Error(`Unexpected HTTP status ${statusCode} for ${archiveLocation}`);
+        }
         // Abort download if no traffic received over the socket.
         downloadResponse.message.socket.setTimeout(constants_2.SocketTimeout, () => {
             downloadResponse.message.destroy();
             core.debug(`Aborting download, socket timed out after ${constants_2.SocketTimeout} ms`);
         });
-        yield pipeResponseToStream(downloadResponse, writeStream);
+        // to a file of its own: a download which fails must not leave a file behind which is taken for the download
+        const temporaryPath = archivePath + ".download";
+        try {
+            yield pipeResponseToStream(downloadResponse, fs.createWriteStream(temporaryPath));
+            fs.renameSync(temporaryPath, archivePath);
+        }
+        catch (err) {
+            fs.rmSync(temporaryPath, { force: true });
+            throw err;
+        }
     });
 }
 exports.downloadCacheHttpClient = downloadCacheHttpClient;
+/**
+ * Whether a file is a zip file (and so can be a jar): it starts with the signature of a local file header.
+ *
+ * @param path the file
+ */
+function isZipFile(path) {
+    if (!fs.existsSync(path)) {
+        return false;
+    }
+    const signature = Buffer.alloc(4);
+    const file = fs.openSync(path, "r");
+    try {
+        if (fs.readSync(file, signature, 0, 4, 0) < 4) {
+            return false;
+        }
+    }
+    finally {
+        fs.closeSync(file);
+    }
+    return signature.equals(Buffer.from([0x50, 0x4b, 0x03, 0x04]));
+}
+exports.isZipFile = isZipFile;
 /**
  * Pipes the body of a HTTP response to a stream
  *
@@ -89003,15 +89039,27 @@ function prepareCleanup() {
         console.log("Prepare for cleanup of Maven cache..");
         const mavenDirectory = utils.ensureMavenDirectoryExists();
         const path = mavenDirectory + "/agent-1.0.1.jar";
-        if (!fs.existsSync(path)) {
-            yield downloadCacheHttpClient("https://repo1.maven.org/maven2/com/github/skjolber/maven-pom-recorder/agent/1.0.1/agent-1.0.1.jar", path);
+        if (fs.existsSync(path) && !isZipFile(path)) {
+            // left over from a download which failed, perhaps restored from a cache: as a Java agent it would stop every JVM
+            console.log("Remove agent which is not a jar file..");
+            fs.rmSync(path, { force: true });
         }
-        if (fs.existsSync(path)) {
+        if (!fs.existsSync(path)) {
+            try {
+                yield downloadCacheHttpClient("https://repo1.maven.org/maven2/com/github/skjolber/maven-pom-recorder/agent/1.0.1/agent-1.0.1.jar", path);
+            }
+            catch (err) {
+                console.log("Unable to download agent", err);
+            }
+        }
+        if (isZipFile(path)) {
             const mavenrc = os.homedir() + "/.mavenrc";
             const command = `export MAVEN_OPTS="$MAVEN_OPTS -javaagent:${path}"\n`;
             fs.appendFileSync(mavenrc, command);
         }
         else {
+            // without the agent the build runs as usual; the cache is then not cleaned
+            fs.rmSync(path, { force: true });
             console.log("Unable to prepare cleanup");
         }
     });
