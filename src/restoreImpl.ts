@@ -276,12 +276,13 @@ export async function run(): Promise<void> {
             hashes = [...new Set(hashes)];
 
             // get the commit hash messages
+            // concat, not push(...): a history can have more commits than a function call takes arguments
             let commmitHashMessages = new Array<string>();
             if (detached) {
-                commmitHashMessages.push(...(await getCommitHashMessages()));
+                commmitHashMessages = await getCommitHashMessages();
             }
-            commmitHashMessages.push(
-                ...(await getCommitHashMessages(logTarget))
+            commmitHashMessages = commmitHashMessages.concat(
+                await getCommitHashMessages(logTarget)
             );
             // newest first: a second copy of the history of the parent would
             // put newer commits after a [cache clear] commit

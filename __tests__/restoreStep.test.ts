@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "@jest/globals";
+import { execFileSync } from "child_process";
 import * as fs from "fs";
 import nock from "nock";
 import * as path from "path";
@@ -160,6 +161,46 @@ describe("cache keys", () => {
 
         expect(requestedKeys(cache)).toEqual(keys(c3, c2));
     });
+
+    test("are found in a long history, as checked out with fetch-depth: 0", async () => {
+        // more commits than a function call takes arguments
+        const commits = 150_000;
+        const stream = [
+            "commit refs/heads/main",
+            "mark :1",
+            "committer Test <test@example.com> 1700000000 +0000",
+            "data 7",
+            "Initial",
+            "M 100644 inline pom.xml",
+            "data 10",
+            "<project/>"
+        ];
+        for (let i = 2; i <= commits; i++) {
+            const message = "Commit " + i;
+            stream.push(
+                "commit refs/heads/main",
+                `mark :${i}`,
+                `committer Test <test@example.com> ${1700000000 + i} +0000`,
+                `data ${message.length}`,
+                message,
+                `from :${i - 1}`
+            );
+        }
+        execFileSync("git", ["fast-import", "--quiet"], {
+            cwd: origin,
+            env: process.env,
+            input: stream.join("\n") + "\n"
+        });
+        git(origin, "reset", "-q", "--hard", "main");
+        const c1 = git(origin, "rev-list", "--max-parents=0", "HEAD");
+        git(env.root, "clone", "-q", origin, env.workspace);
+        process.chdir(env.workspace);
+
+        await run();
+
+        expect(process.exitCode).toBeUndefined();
+        expect(requestedKeys(cache)).toEqual(keys(c1));
+    }, 120_000);
 
     test("fall back to a hash of the build files without git history", async () => {
         commit(origin, "Initial", { "README.md": "a" });
