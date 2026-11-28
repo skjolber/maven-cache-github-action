@@ -13,4 +13,8 @@ allowed:
 
 reviewed:
   npm:
-  - sax
+  - "@actions/http-client" # MIT, with a header licensee does not recognize
+  - "@protobuf-ts/runtime" # Apache-2.0 AND BSD-3-Clause
+  - balanced-match # MIT, with two copyright lines
+  - brace-expansion # MIT, with two copyright lines
+  - minimatch # BlueOak-1.0.0, a permissive license
