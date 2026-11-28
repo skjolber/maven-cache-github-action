@@ -18,12 +18,19 @@ export async function downloadCacheHttpClient(
     archiveLocation: string,
     archivePath: string
 ): Promise<void> {
-    const writeStream = fs.createWriteStream(archivePath);
     const httpClient = new HttpClient("actions/cache");
     const downloadResponse = await retryHttpClientResponse(
         "downloadCache",
         async () => httpClient.get(archiveLocation)
     );
+    const statusCode = downloadResponse.message.statusCode;
+    if (statusCode !== 200) {
+        // the body is an error page, not the file
+        downloadResponse.message.resume();
+        throw new Error(
+            `Unexpected HTTP status ${statusCode} for ${archiveLocation}`
+        );
+    }
 
     // Abort download if no traffic received over the socket.
     downloadResponse.message.socket.setTimeout(SocketTimeout, () => {
@@ -33,7 +40,39 @@ export async function downloadCacheHttpClient(
         );
     });
 
-    await pipeResponseToStream(downloadResponse, writeStream);
+    // to a file of its own: a download which fails must not leave a file behind which is taken for the download
+    const temporaryPath = archivePath + ".download";
+    try {
+        await pipeResponseToStream(
+            downloadResponse,
+            fs.createWriteStream(temporaryPath)
+        );
+        fs.renameSync(temporaryPath, archivePath);
+    } catch (err: unknown) {
+        fs.rmSync(temporaryPath, { force: true });
+        throw err;
+    }
+}
+
+/**
+ * Whether a file is a zip file (and so can be a jar): it starts with the signature of a local file header.
+ *
+ * @param path the file
+ */
+export function isZipFile(path: string): boolean {
+    if (!fs.existsSync(path)) {
+        return false;
+    }
+    const signature = Buffer.alloc(4);
+    const file = fs.openSync(path, "r");
+    try {
+        if (fs.readSync(file, signature, 0, 4, 0) < 4) {
+            return false;
+        }
+    } finally {
+        fs.closeSync(file);
+    }
+    return signature.equals(Buffer.from([0x50, 0x4b, 0x03, 0x04]));
 }
 
 /**
@@ -56,17 +95,28 @@ export async function prepareCleanup(): Promise<void> {
     const mavenDirectory = utils.ensureMavenDirectoryExists();
 
     const path = mavenDirectory + "/agent-1.0.1.jar";
-    if (!fs.existsSync(path)) {
-        await downloadCacheHttpClient(
-            "https://repo1.maven.org/maven2/com/github/skjolber/maven-pom-recorder/agent/1.0.1/agent-1.0.1.jar",
-            path
-        );
+    if (fs.existsSync(path) && !isZipFile(path)) {
+        // left over from a download which failed, perhaps restored from a cache: as a Java agent it would stop every JVM
+        console.log("Remove agent which is not a jar file..");
+        fs.rmSync(path, { force: true });
     }
-    if (fs.existsSync(path)) {
+    if (!fs.existsSync(path)) {
+        try {
+            await downloadCacheHttpClient(
+                "https://repo1.maven.org/maven2/com/github/skjolber/maven-pom-recorder/agent/1.0.1/agent-1.0.1.jar",
+                path
+            );
+        } catch (err: unknown) {
+            console.log("Unable to download agent", err);
+        }
+    }
+    if (isZipFile(path)) {
         const mavenrc = os.homedir() + "/.mavenrc";
         const command = `export MAVEN_OPTS="$MAVEN_OPTS -javaagent:${path}"\n`;
         fs.appendFileSync(mavenrc, command);
     } else {
+        // without the agent the build runs as usual; the cache is then not cleaned
+        fs.rmSync(path, { force: true });
         console.log("Unable to prepare cleanup");
     }
 }
