@@ -1,0 +1,40 @@
+name: Licenses
+
+# Checks that .licenses has a record of the license of every production dependency.
+# After changing dependencies, update the records with 'licensed cache' (https://github.com/licensee/licensed).
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  licensed:
+    name: Check licenses
+    runs-on: ubuntu-latest
+    env:
+      # licensed reads package.json in the encoding of the locale, and the author is not ASCII
+      LANG: C.UTF-8
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24.x
+          cache: npm
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.4'
+      - name: Install licensed
+        run: gem install licensed --version 5.1.0 --no-document
+      - name: Check license records
+        run: licensed status
