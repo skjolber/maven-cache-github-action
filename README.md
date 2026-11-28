@@ -30,23 +30,25 @@ jobs:
     name: Maven build with caching
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
-      - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/checkout@v7
+      - name: Set up JDK 25
+        uses: actions/setup-java@v6
         with:
-          java-version: 21
+          java-version: 25
           distribution: liberica
       - name: Restore Maven cache
-        uses: skjolber/maven-cache-github-action@v3.1.1
+        uses: skjolber/maven-cache-github-action@v4.0.0
         with:
           step: restore
       - name: Build hello-world application with Maven
         run: mvn --batch-mode --update-snapshots verify
       - name: Save Maven cache
-        uses: skjolber/maven-cache-github-action@v3.1.1
+        uses: skjolber/maven-cache-github-action@v4.0.0
         with:
           step: save
 ```
+
+The action runs on Node 24, so self-hosted runners must be at version 2.327.1 or newer.
 
 The second steps saves your cache even if the dependencies were only partially resolved:
 

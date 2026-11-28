@@ -26,9 +26,7 @@ export enum Outputs {
 
 export enum State {
     Step = "STEP",
-    FailureHash = "FAILUREHASH",
-    UploadChunkSize = "UPLOADCHUNKSIZE",
-    EnableCrossOsArchive = "ENABLECROSSOSARCHIVE"
+    FailureHash = "FAILUREHASH"
 }
 
 export enum BuildSystems {

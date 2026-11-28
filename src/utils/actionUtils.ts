@@ -1,3 +1,4 @@
+import * as cache from "@actions/cache";
 import * as core from "@actions/core";
 import * as fs from "fs";
 import * as os from "os";
@@ -17,7 +18,31 @@ export function isGhes(): boolean {
     const ghUrl = new URL(
         process.env["GITHUB_SERVER_URL"] || "https://github.com"
     );
-    return ghUrl.hostname.toUpperCase() !== "GITHUB.COM";
+
+    const hostname = ghUrl.hostname.trimEnd().toUpperCase();
+    const isGitHubHost = hostname === "GITHUB.COM";
+    const isGitHubEnterpriseCloudHost = hostname.endsWith(".GHE.COM");
+    const isLocalHost = hostname.endsWith(".LOCALHOST");
+
+    return !isGitHubHost && !isGitHubEnterpriseCloudHost && !isLocalHost;
+}
+
+export function isCacheFeatureAvailable(): boolean {
+    if (cache.isFeatureAvailable()) {
+        return true;
+    }
+
+    if (isGhes()) {
+        logWarning(
+            "Cache action is only supported on GHES version >= 3.5. If you are on version >= 3.5, please check with your GHES admin whether the Actions cache service is enabled."
+        );
+        return false;
+    }
+
+    logWarning(
+        "An internal error has occurred in cache backend. Please check https://www.githubstatus.com/ for any ongoing issue in actions."
+    );
+    return false;
 }
 
 export function isExactKeyMatch(key: string, cacheKey?: string): boolean {
@@ -61,9 +86,8 @@ export function ensureMavenDirectoryExists(): string {
 
 export function isMavenWrapperDirectory(): boolean {
     const mavenDirectory = toAbsolutePath(MavenWrapperPath);
-    return fs.existsSync(mavenDirectory)
+    return fs.existsSync(mavenDirectory);
 }
-
 
 export function getOptionalInputAsString(
     name: string,
@@ -148,5 +172,8 @@ export function getKeyPaths() {
 }
 
 export function getCacheKeyPrefix() {
-    return getOptionalInputAsString(Inputs.CacheKeyPrefix, 'maven-cache-github-action');
+    return getOptionalInputAsString(
+        Inputs.CacheKeyPrefix,
+        "maven-cache-github-action"
+    );
 }
