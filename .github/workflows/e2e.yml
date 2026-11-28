@@ -1,0 +1,115 @@
+name: End to end
+
+# Builds the project in __tests__/e2e with the action twice, against the real cache service:
+#  - save: restores nothing, then saves the dependencies of the build
+#  - restore: changes the build file, so that it restores the outdated cache from 'save',
+#    then saves a cache without the dependency it removed
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  KEY_PATH: __tests__/e2e/pom.xml
+
+jobs:
+  save:
+    name: Save (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      # caches of this run and operating system only; caches of Linux and macOS can have the same version
+      CACHE_KEY_PREFIX: e2e-${{ github.run_id }}-${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Set up JDK
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 25
+      - name: Restore Maven cache
+        id: restore
+        uses: ./
+        with:
+          step: restore
+          key-path: ${{ env.KEY_PATH }}
+          cache-key-prefix: ${{ env.CACHE_KEY_PREFIX }}
+      - name: Expect no cache
+        # a rerun finds the cache of the first attempt
+        if: github.run_attempt == 1
+        shell: bash
+        env:
+          CACHE_RESTORE: ${{ steps.restore.outputs.cache-restore }}
+        run: test "$CACHE_RESTORE" = none
+      - name: Build
+        run: mvn --batch-mode --file ${{ env.KEY_PATH }} verify
+      - name: Save Maven cache
+        uses: ./
+        with:
+          step: save
+          cache-key-prefix: ${{ env.CACHE_KEY_PREFIX }}
+
+  restore:
+    name: Restore (${{ matrix.os }})
+    needs: save
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      # the caches which the save job saved for the same operating system
+      CACHE_KEY_PREFIX: e2e-${{ github.run_id }}-${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Set up JDK
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 25
+      - name: Remove a dependency from the build file
+        shell: bash
+        run: |
+          perl -0pi -e 's/\s*<!-- removed by the e2e workflow -->.*?<!-- \/removed -->//s' "$KEY_PATH"
+          if grep -q gson "$KEY_PATH"; then
+            echo "::error::Unable to remove the dependency"
+            exit 1
+          fi
+          git -c user.name=e2e -c user.email=e2e@example.com commit --quiet --all --message "Remove gson"
+      - name: Restore Maven cache
+        id: restore
+        uses: ./
+        with:
+          step: restore
+          key-path: ${{ env.KEY_PATH }}
+          cache-key-prefix: ${{ env.CACHE_KEY_PREFIX }}
+      - name: Expect the cache of the previous build file
+        shell: bash
+        env:
+          CACHE_RESTORE: ${{ steps.restore.outputs.cache-restore }}
+        run: test "$CACHE_RESTORE" = partial
+      - name: Build
+        run: mvn --batch-mode --file ${{ env.KEY_PATH }} verify
+      - name: Save Maven cache
+        uses: ./
+        with:
+          step: save
+          cache-key-prefix: ${{ env.CACHE_KEY_PREFIX }}
+      - name: Expect the removed dependency to be cleaned from the cache
+        # mvn.cmd does not read ~/.mavenrc, so the agent which records the artifacts in use does not run on Windows
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          test -d ~/.m2/repository/org/apache/commons/commons-lang3/3.19.0
+          test ! -e ~/.m2/repository/com/google/code/gson/gson/2.13.2
