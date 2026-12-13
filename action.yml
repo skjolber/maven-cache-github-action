@@ -3,7 +3,7 @@ description: "Better Maven dependency caching than Github's own cache action."
 author: 'Thomas Skjølberg'
 inputs:
   step:
-    description: 'Build step step, i.e. restore or save'
+    description: 'restore before the Maven build, save after it: use the action twice in a job, once for each step'
     required: true
   depth:
     description: 'Maximum git history depth to search for changes to build files. Defaults to 100 commits.'
@@ -16,7 +16,7 @@ inputs:
     default: 'false'
     required: false
   key-path:
-    description: 'A list of files, directories, and wildcard patterns used to detect files which affects cache content'
+    description: 'Files, directories and wildcard patterns of the build files which affect the cache content, one per line'
     default: '**/pom.xml'
     required: false
   wrapper:

@@ -4,6 +4,7 @@ This [Github Action](https://docs.github.com/en/actions) adds improved support f
 Features:
   * restores dependency cache with the help of the git history
   * clears unused dependencies before saving caches
+  * caches the dependencies of failed builds too
   * caches the Maven wrapper if present
   * relies on Github Action's built-in cache infrastructure (just like Github's [Cache Action](https://github.com/actions/cache))
 
@@ -17,6 +18,7 @@ Audience:
     * repos with limited transfer capacity, and/or
     * repos where data transfer is limited or [increases cost](https://jfrog.com/pricing/)
   * also works well with Maven Central 
+  * unstable repositories, which time out or drop connections: when downloads fail, the build fails, but the action still caches the artifacts that were downloaded. It also removes Maven's records of the failed downloads (the `*.lastUpdated` files), so that the next build tries them again and only downloads what is still missing. A failed build is cached only once for each change to the build files, because a saved cache cannot be replaced.
 
 Note that Github seems to have an excellent network connection to Maven Central, so reducing the reliance of the (private) third party repositories by lettings projects additionally (i.e. first) connect directly to Maven Central might be a good alternative.
 
@@ -54,6 +56,10 @@ The second steps saves your cache even if the dependencies were only partially r
 
  * artifact transfers fails
  * partial build
+
+Run the save step only when the build succeeds, which is the default: do not add `if: always()` to it. When the build fails, the action saves the cache by itself, in a post step, and marks the cache as incomplete, so that the next successful build saves a complete one. A save step that ran after a failed build would mark the incomplete cache as complete, and later builds would download the missing dependencies every time, until the build files change.
+
+The action fetches the git history it needs, so `actions/checkout` needs no `fetch-depth`.
 
 ### Inputs
 
