@@ -55,7 +55,7 @@ The second steps saves your cache even if the dependencies were only partially r
  * artifact transfers fails
  * partial build
 
-Do not add `if: always()` to the save step. On a failed build, the action saves the cache on its own, under a key that marks it as incomplete. A save step that runs after a failed build would save the incomplete cache as complete.
+Run the save step only when the build succeeds, which is the default: do not add `if: always()` to it. When the build fails, the action saves the cache by itself, in a post step, and marks the cache as incomplete, so that the next successful build saves a complete one. A save step that ran after a failed build would mark the incomplete cache as complete, and later builds would download the missing dependencies every time, until the build files change.
 
 The action fetches the git history it needs, so `actions/checkout` needs no `fetch-depth`.
 
