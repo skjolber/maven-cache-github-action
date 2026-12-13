@@ -11207,6 +11207,9 @@ class StreamHandler extends AsyncResource {
     this.body = body
     this.onInfo = onInfo || null
     this.throwOnError = throwOnError || false
+    // Set once the factory's writable is tracked: from then on its lifecycle
+    // owns the callback, which must not be invoked from onError.
+    this.responseStarted = false
 
     if (util.isStream(body)) {
       body.on('error', (err) => {
@@ -11285,12 +11288,16 @@ class StreamHandler extends AsyncResource {
         }
 
         this.callback = null
-        this.runInAsyncScope(callback, null, err || null, { opaque, trailers })
+        if (callback) {
+          this.runInAsyncScope(callback, null, err || null, { opaque, trailers })
+        }
 
         if (err) {
           abort()
         }
       })
+
+      this.responseStarted = true
     }
 
     res.on('drain', resume)
@@ -11334,7 +11341,7 @@ class StreamHandler extends AsyncResource {
     if (res) {
       this.res = null
       util.destroy(res, err)
-    } else if (callback) {
+    } else if (callback && !this.responseStarted) {
       this.callback = null
       queueMicrotask(() => {
         this.runInAsyncScope(callback, null, err, { opaque })
@@ -15119,9 +15126,31 @@ class Parser {
   finish () {
     assert(currentParser === null)
     assert(this.ptr != null)
-    assert(!this.paused)
 
     const { llhttp } = this
+
+    // The peer closed the connection. If the body parser was paused by
+    // backpressure we must finish parsing before signalling EOF, otherwise
+    // llhttp_finish() would crash (it used to assert !paused) or report a
+    // half-parsed message. Backpressure is advisory here: onData keeps buffering
+    // delivered bytes into the response stream, so resume across pauses and
+    // drain whatever is still buffered on the socket. A Content-Length/chunked
+    // body reaches on_message_complete during execute(); an EOF-delimited body
+    // stays paused (its length is unknown) and is completed by llhttp_finish().
+    if (this.paused) {
+      let data
+      do {
+        llhttp.llhttp_resume(this.ptr)
+        this.paused = false
+        data = this.socket.read() || EMPTY_BUF
+        this.execute(data)
+      } while (this.paused && data.length > 0)
+
+      if (this.paused) {
+        llhttp.llhttp_resume(this.ptr)
+        this.paused = false
+      }
+    }
 
     let ret
 
@@ -18083,18 +18112,36 @@ class EnvHttpProxyAgent extends DispatcherBase {
 
     const { httpProxy, httpsProxy, noProxy, ...agentOpts } = opts
 
-    this[kNoProxyAgent] = new Agent(agentOpts)
+    // The environment picks the route (direct, NO_PROXY or proxied), so the
+    // TLS options for the target must apply on every route, merged the same
+    // way: field by field, `connect` over `requestTls` over `tls`. The direct
+    // Agent reads them from `connect` and `tls`, a ProxyAgent from
+    // `requestTls`. A `connect` function is a custom connector: it is used
+    // as-is on direct routes and cannot be applied to the target of a proxy.
+    const { connect, tls, requestTls } = agentOpts
+    const connectOpts = typeof connect === 'function' ? undefined : connect
+    const tlsOpts = typeof tls === 'object' ? tls : undefined
+
+    this[kNoProxyAgent] = new Agent(
+      requestTls && typeof connect !== 'function'
+        ? { ...agentOpts, connect: { ...requestTls, ...connect } }
+        : agentOpts
+    )
+
+    const proxyOpts = connectOpts || tlsOpts
+      ? { ...agentOpts, requestTls: { ...tlsOpts, ...requestTls, ...connectOpts } }
+      : agentOpts
 
     const HTTP_PROXY = httpProxy ?? process.env.http_proxy ?? process.env.HTTP_PROXY
     if (HTTP_PROXY) {
-      this[kHttpProxyAgent] = new ProxyAgent({ ...agentOpts, uri: HTTP_PROXY })
+      this[kHttpProxyAgent] = new ProxyAgent({ ...proxyOpts, uri: HTTP_PROXY })
     } else {
       this[kHttpProxyAgent] = this[kNoProxyAgent]
     }
 
     const HTTPS_PROXY = httpsProxy ?? process.env.https_proxy ?? process.env.HTTPS_PROXY
     if (HTTPS_PROXY) {
-      this[kHttpsProxyAgent] = new ProxyAgent({ ...agentOpts, uri: HTTPS_PROXY })
+      this[kHttpsProxyAgent] = new ProxyAgent({ ...proxyOpts, uri: HTTPS_PROXY })
     } else {
       this[kHttpsProxyAgent] = this[kHttpProxyAgent]
     }
@@ -18814,7 +18861,10 @@ class ProxyAgent extends DispatcherBase {
       : []
     this[kRequestTls] = opts.requestTls
     this[kProxyTls] = opts.proxyTls
-    this[kProxyHeaders] = opts.headers || {}
+    // Copy the caller's headers: proxy-authorization is added below, and it
+    // must not leak into an object the caller shares with other agents (such
+    // as the HTTP and HTTPS proxies of an EnvHttpProxyAgent) or requests.
+    this[kProxyHeaders] = { ...opts.headers }
     this[kTunnelProxy] = proxyTunnel
 
     if (opts.auth && opts.token) {
@@ -19029,6 +19079,9 @@ const globalDispatcher = Symbol.for('undici.globalDispatcher.1')
 const { InvalidArgumentError } = __nccwpck_require__(8707)
 const Agent = __nccwpck_require__(7405)
 
+// Fallback storage for when globalThis is not extensible (e.g. frozen)
+let fallbackDispatcher
+
 if (getGlobalDispatcher() === undefined) {
   setGlobalDispatcher(new Agent())
 }
@@ -19037,16 +19090,27 @@ function setGlobalDispatcher (agent) {
   if (!agent || typeof agent.dispatch !== 'function') {
     throw new InvalidArgumentError('Argument agent must implement Agent')
   }
-  Object.defineProperty(globalThis, globalDispatcher, {
-    value: agent,
-    writable: true,
-    enumerable: false,
-    configurable: false
-  })
+
+  try {
+    Object.defineProperty(globalThis, globalDispatcher, {
+      value: agent,
+      writable: true,
+      enumerable: false,
+      configurable: false
+    })
+  } catch (err) {
+    // globalThis is not extensible (e.g. Object.freeze(globalThis))
+    // Use fallback storage instead
+    if (err instanceof TypeError) {
+      fallbackDispatcher = agent
+      return
+    }
+    throw err
+  }
 }
 
 function getGlobalDispatcher () {
-  return globalThis[globalDispatcher]
+  return globalThis[globalDispatcher] ?? fallbackDispatcher
 }
 
 module.exports = {
@@ -19229,8 +19293,17 @@ class RedirectHandler {
     // Remove headers referring to the original URL.
     // By default it is Host only, unless it's a 303 (see below), which removes also all Content-* headers.
     // https://tools.ietf.org/html/rfc7231#section-6.4
-    this.opts.headers = cleanRequestHeaders(this.opts.headers, statusCode === 303, this.opts.origin !== origin)
+    // this.opts.origin may be a URL object or a non-canonical string, while
+    // origin is always URL.origin, so compare normalized origins.
+    const crossOrigin = !this.opts.origin || new URL(this.opts.origin).origin !== origin
+    this.opts.headers = cleanRequestHeaders(this.opts.headers, statusCode === 303, crossOrigin)
     this.opts.path = path
+    if (crossOrigin && this.opts.servername != null) {
+      // A TLS servername chosen for the original host must not be used to
+      // verify the certificate of another origin. Let the next request derive
+      // it from the new host instead.
+      this.opts.servername = null
+    }
     this.opts.origin = origin
     this.opts.maxRedirections = 0
     this.opts.query = null
@@ -35816,7 +35889,7 @@ const {
   kReceivedClose,
   kResponse
 } = __nccwpck_require__(1216)
-const { fireEvent, failWebsocketConnection, isClosing, isClosed, isEstablished, parseExtensions } = __nccwpck_require__(8625)
+const { fireEvent, failWebsocketConnection, isConnecting, isClosing, isClosed, isEstablished, parseExtensions } = __nccwpck_require__(8625)
 const { channels } = __nccwpck_require__(2414)
 const { CloseEvent } = __nccwpck_require__(5188)
 const { makeRequest } = __nccwpck_require__(9967)
@@ -35915,7 +35988,10 @@ function establishWebSocketConnection (url, protocols, client, ws, onEstablish, 
       // 1. If response is a network error or its status is not 101,
       //    fail the WebSocket connection.
       if (response.type === 'error' || response.status !== 101) {
-        failWebsocketConnection(ws, 'Received network error or non-101 status code.')
+        // close() aborts the fetch after it has already failed the connection.
+        if (isConnecting(ws)) {
+          failWebsocketConnection(ws, 'Received network error or non-101 status code.')
+        }
         return
       }
 
@@ -37476,7 +37552,7 @@ module.exports = {
 
 const { kReadyState, kController, kResponse, kBinaryType, kWebSocketURL } = __nccwpck_require__(1216)
 const { states, opcodes } = __nccwpck_require__(736)
-const { ErrorEvent, createFastMessageEvent } = __nccwpck_require__(5188)
+const { ErrorEvent, CloseEvent, createFastMessageEvent } = __nccwpck_require__(5188)
 const { isUtf8 } = __nccwpck_require__(4573)
 const { collectASequenceOfCodePointsFast, removeHTTPWhitespace } = __nccwpck_require__(1900)
 
@@ -37676,11 +37752,26 @@ function failWebsocketConnection (ws, reason) {
     response.socket.destroy()
   }
 
+  // A connection that was never established has no socket close listener,
+  // so the connection is closed here instead of in onSocketClose.
+  const wasConnecting = isConnecting(ws)
+
+  if (wasConnecting) {
+    ws[kReadyState] = states.CLOSED
+  }
+
   if (reason) {
     // TODO: process.nextTick
     fireEvent('error', ws, (type, init) => new ErrorEvent(type, init), {
       error: new Error(reason),
       message: reason
+    })
+  }
+
+  if (wasConnecting) {
+    fireEvent('close', ws, (type, init) => new CloseEvent(type, init), {
+      wasClean: false,
+      code: 1006
     })
   }
 }
@@ -42261,11 +42352,13 @@ const escOpen = '\0OPEN' + Math.random().toFixed(16) + '\0';
 const escClose = '\0CLOSE' + Math.random().toFixed(16) + '\0';
 const escComma = '\0COMMA' + Math.random().toFixed(16) + '\0';
 const escPeriod = '\0PERIOD' + Math.random().toFixed(16) + '\0';
+const escRewrittenClose = '\0RCLOS' + Math.random().toFixed(16) + '\0';
 const escSlashPattern = new RegExp(escSlash, 'g');
 const escOpenPattern = new RegExp(escOpen, 'g');
 const escClosePattern = new RegExp(escClose, 'g');
 const escCommaPattern = new RegExp(escComma, 'g');
 const escPeriodPattern = new RegExp(escPeriod, 'g');
+const escRewrittenClosePattern = new RegExp(escRewrittenClose, 'g');
 const slashPattern = /\\\\/g;
 const openPattern = /\\{/g;
 const closePattern = /\\}/g;
@@ -42322,6 +42415,9 @@ function numeric(str) {
     return !isNaN(str) ? parseInt(str, 10) : str.charCodeAt(0);
 }
 function escapeBraces(str) {
+    if (str.indexOf('\\') === -1) {
+        return str;
+    }
     return str
         .replace(slashPattern, escSlash)
         .replace(openPattern, escOpen)
@@ -42330,10 +42426,14 @@ function escapeBraces(str) {
         .replace(periodPattern, escPeriod);
 }
 function unescapeBraces(str) {
+    if (str.indexOf('\0') === -1) {
+        return str;
+    }
     return str
         .replace(escSlashPattern, '\\')
         .replace(escOpenPattern, '{')
         .replace(escClosePattern, '}')
+        .replace(escRewrittenClosePattern, '}')
         .replace(escCommaPattern, ',')
         .replace(escPeriodPattern, '.');
 }
@@ -42423,6 +42523,68 @@ function commaSetFollows(str, budget) {
     }
     return false;
 }
+// Whether `body` contains a top-level `..` not directly before `}` (including
+// a `}` escaped by the `{a},b}` rewrite). In bash's `brace_gobbler`, such a
+// group already closes at its own `}` instead of scanning on for `,` or a
+// later `}`.
+function hasTopLevelSeq(body) {
+    if (body.indexOf('..') === -1) {
+        return false;
+    }
+    let depth = 0;
+    for (let i = 0; i < body.length; i++) {
+        const c = body.charCodeAt(i);
+        if (c === 0x7b) {
+            depth++;
+        }
+        else if (c === 0x7d) {
+            depth--;
+        }
+        else if (depth === 0 &&
+            c === 0x2e &&
+            body.charCodeAt(i + 1) === 0x2e &&
+            i + 2 < body.length &&
+            !body.startsWith(escRewrittenClose, i + 2)) {
+            return true;
+        }
+    }
+    return false;
+}
+// Bash closes a group at a later `}` when a top-level `,` or `..` (not
+// directly before `}`) comes first (`{a}..{1..2}}`). Returns the index of that
+// `}`, or -1 if none is found. Charged for the prefix scanned; overdrawing
+// leaves `budget.remaining` negative so the caller keeps the rest literal.
+function runsPast(str, budget) {
+    const limit = Math.min(str.length, budget.remaining + 1);
+    let depth = 0;
+    let separated = false;
+    for (let i = 0; i < limit; i++) {
+        const c = str.charCodeAt(i);
+        if (c === 0x7b) {
+            depth++;
+        }
+        else if (c === 0x7d) {
+            if (depth > 0) {
+                depth--;
+            }
+            else if (separated) {
+                budget.remaining -= i + 1;
+                return i;
+            }
+        }
+        else if (depth === 0) {
+            if (c === 0x2c ||
+                (c === 0x2e &&
+                    str.charCodeAt(i + 1) === 0x2e &&
+                    str.charCodeAt(i + 2) !== 0x7d &&
+                    !str.startsWith(escRewrittenClose, i + 2))) {
+                separated = true;
+            }
+        }
+    }
+    budget.remaining -= str.length;
+    return -1;
+}
 /**
  * Basically just str.split(","), but handling cases
  * where we have nested braced sections, which should be
@@ -42492,7 +42654,17 @@ function expand(str, options = {}) {
     if (str.slice(0, 2) === '{}') {
         str = '\\{\\}' + str.slice(2);
     }
-    return expand_(escapeBraces(str), max, maxLength, maxDepth, 0, maxRewrites, { remaining: maxSteps }, true).map(unescapeBraces);
+    const escaped = escapeBraces(str);
+    const budget = { remaining: maxSteps, rewrote: false };
+    const out = expand_(escaped, max, maxLength, maxDepth, 0, maxRewrites, budget, true);
+    // A sentinel can only come from escaping or from the `{a},b}` rewrite (input
+    // cannot hold one, since each has a random part), and every result is built
+    // from the escaped string, braces, commas and sequence values, so with
+    // neither there is nothing to unescape.
+    if (escaped === str && !budget.rewrote) {
+        return out;
+    }
+    return out.map(unescapeBraces);
 }
 function embrace(str) {
     return '{' + str + '}';
@@ -42566,7 +42738,8 @@ function expandSequence(body, isAlphaSequence, max, maxLength, budget) {
         incr *= -1;
         test = gte;
     }
-    const pad = n.some(isPadded);
+    // Like Bash, only the endpoints set the width: `{1..10..02}` is `1 3 5 7 9`.
+    const pad = isPadded(n[0]) || isPadded(n[1]);
     // A padded value is built a character at a time to `width`, which the input
     // sets, so it costs one step per character: 64KB of
     // `('{' + '0'.repeat(100) + '..99999}').repeat(n)` took 7 seconds charged
@@ -42637,25 +42810,33 @@ function expand_(str, max, maxLength, maxDepth, depth, maxRewrites, budget, isTo
     let firstGroup = true;
     // `str` with its unmatched `{` masked, once a scan has run into them
     let masked = str;
+    // Each suffix check stays false for every later tail once it fails once.
+    let noCommaSet = false;
+    let noRunsPast = false;
+    // Literal text joined onto the next prefix, as in `{a}{1..3}`.
+    let pending = '';
     for (;;) {
         const m = balancedWithBudget(str, masked, budget);
         // No brace set left, or no step budget left to look for one: the rest of
         // the string is literal.
         if (!m) {
-            return combine(acc, str, [''], max, maxLength, dropEmpties, budget);
+            const tail = pending + str;
+            return combine(acc, tail, [''], max, maxLength, dropEmpties, budget);
         }
         if (m.unmatched) {
             masked = maskUnmatchedOpens(masked, budget);
         }
         // no need to expand pre, since it is guaranteed to be free of brace-sets
-        const pre = m.pre;
+        const pre = pending + m.pre;
         // This set and the rest of the string, literal: for a set that cannot
         // expand, and for one the step budget runs out on. Once it is overdrawn,
         // every set still being expanded, at every level, stays literal like this -
         // otherwise each level above would go on combining, and wrapping and
         // expanding again, results the budget was too small for.
         const literal = () => combine(acc, pre + '{' + m.body + '}' + m.post, [''], max, maxLength, dropEmpties, budget);
-        if (/\$$/.test(pre)) {
+        // Test `m.pre`, not `pre`: `pre` carries every literal group so far.
+        if (/\$$/.test(m.pre)) {
+            pending = '';
             acc = combine(acc, pre + '{' + m.body + '}', [''], max, maxLength, dropEmpties && !m.post.length, budget);
             firstGroup = false;
             if (!m.post.length)
@@ -42669,21 +42850,53 @@ function expand_(str, max, maxLength, maxDepth, depth, maxRewrites, budget, isTo
         const isSequence = isNumericSequence || isAlphaSequence;
         const isOptions = m.body.indexOf(',') >= 0;
         if (!isSequence && !isOptions) {
-            // {a},b}
-            if (rewrites < maxRewrites && commaSetFollows(m.post, budget)) {
-                rewrites++;
-                str = m.pre + '{' + m.body + escClose + m.post;
-                // Taking a `}` away never gives an unmatched `{` a partner, so what
-                // is masked stays unmatched. The `{` it closed can be left without
-                // one, and the next scan masks it.
-                masked =
-                    masked.slice(0, m.end) + escClose + masked.slice(m.end + 1);
-                isTop = true;
-                continue;
+            // {a},b}, and a group bash would close later than this `}`. A body that
+            // already has a top-level `..` (not directly before `}`) closes at its
+            // own `}` in bash, so it skips both checks.
+            if (m.post.length && !hasTopLevelSeq(m.body)) {
+                if (!noCommaSet && rewrites < maxRewrites) {
+                    if (commaSetFollows(m.post, budget)) {
+                        rewrites++;
+                        budget.rewrote = true;
+                        str = m.pre + '{' + m.body + escRewrittenClose + m.post;
+                        // Taking a `}` away never gives an unmatched `{` a partner, so what
+                        // is masked stays unmatched. The `{` it closed can be left without
+                        // one, and the next scan masks it.
+                        masked =
+                            masked.slice(0, m.end) +
+                                escRewrittenClose +
+                                masked.slice(m.end + 1);
+                        isTop = true;
+                        continue;
+                    }
+                    if (budget.remaining < 0) {
+                        return literal();
+                    }
+                    noCommaSet = true;
+                }
+                if (!noRunsPast) {
+                    const past = runsPast(m.post, budget);
+                    if (budget.remaining < 0) {
+                        return literal();
+                    }
+                    if (past >= 0) {
+                        firstGroup = false;
+                        pending = pre + '{' + m.body + '}' + m.post.slice(0, past + 1);
+                        str = m.post.slice(past + 1);
+                        masked = masked.slice(m.end + 1 + past + 1);
+                        continue;
+                    }
+                    noRunsPast = true;
+                }
             }
-            // Nothing here expands, so the whole remaining string is literal.
-            return literal();
+            // Nothing in this group expands, but the groups after it still can.
+            firstGroup = false;
+            pending = pre + '{' + m.body + '}';
+            str = m.post;
+            masked = masked.slice(m.end + 1);
+            continue;
         }
+        pending = '';
         if (firstGroup) {
             dropEmpties = isTop && !isSequence;
             firstGroup = false;
@@ -55960,6 +56173,13 @@ const nameChar11 =
 //   supplementary code points rather than lone surrogates (which are illegal XML).
 // ---------------------------------------------------------------------------
 
+// XML whitespace production S ::= (#x20 | #x9 | #xD | #xA)+ (same in 1.0 and 1.1).
+// Deliberately NOT JS `\s`: `\s` also matches U+1680 and U+FEFF, which are valid
+// NameChars, so `[NameChar]+(?:\s+[NameChar]+)*` has overlapping quantifiers and
+// backtracks exponentially on a failing match (ReDoS). The separator class must
+// stay disjoint from the NameChar class.
+const XML_WS = '\\x20\\x09\\x0D\\x0A';
+
 const buildRegexes = (startChar, char, flags = '') => {
   const ncStart = startChar.replace(':', '');
   const ncChar = char.replace(':', '');
@@ -55970,7 +56190,7 @@ const buildRegexes = (startChar, char, flags = '') => {
     ncName: new RegExp(`^${ncNamePat}$`, flags),
     qName: new RegExp(`^${ncNamePat}(?::${ncNamePat})?$`, flags),
     nmToken: new RegExp(`^[${char}]+$`, flags),
-    nmTokens: new RegExp(`^[${char}]+(?:\\s+[${char}]+)*$`, flags),
+    nmTokens: new RegExp(`^[${char}]+(?:[${XML_WS}]+[${char}]+)*$`, flags),
   };
 };
 
@@ -56021,7 +56241,7 @@ const getRegexes = (xmlVersion = '1.0', asciiOnly = false) => {
  *   asciiOnly: skip unicode-aware matching, ASCII names only (default false).
  */
 const src_name = (str, { xmlVersion = '1.0', asciiOnly = false } = {}) =>
-  getRegexes(xmlVersion, asciiOnly).name.test(str);
+  typeof str === 'string' && getRegexes(xmlVersion, asciiOnly).name.test(str);
 
 /**
  * Returns true if the string is a valid NCName (Non-Colonized Name).
@@ -56032,7 +56252,7 @@ const src_name = (str, { xmlVersion = '1.0', asciiOnly = false } = {}) =>
  *   asciiOnly: skip unicode-aware matching, ASCII names only (default false).
  */
 const ncName = (str, { xmlVersion = '1.0', asciiOnly = false } = {}) =>
-  getRegexes(xmlVersion, asciiOnly).ncName.test(str);
+  typeof str === 'string' && getRegexes(xmlVersion, asciiOnly).ncName.test(str);
 
 /**
  * Returns true if the string is a valid QName (Qualified Name).
@@ -56043,7 +56263,7 @@ const ncName = (str, { xmlVersion = '1.0', asciiOnly = false } = {}) =>
  *   asciiOnly: skip unicode-aware matching, ASCII names only (default false).
  */
 const qName = (str, { xmlVersion = '1.0', asciiOnly = false } = {}) =>
-  getRegexes(xmlVersion, asciiOnly).qName.test(str);
+  typeof str === 'string' && getRegexes(xmlVersion, asciiOnly).qName.test(str);
 
 /**
  * Returns true if the string is a valid NMToken.
@@ -56054,7 +56274,7 @@ const qName = (str, { xmlVersion = '1.0', asciiOnly = false } = {}) =>
  *   asciiOnly: skip unicode-aware matching, ASCII names only (default false).
  */
 const nmToken = (str, { xmlVersion = '1.0', asciiOnly = false } = {}) =>
-  getRegexes(xmlVersion, asciiOnly).nmToken.test(str);
+  typeof str === 'string' && getRegexes(xmlVersion, asciiOnly).nmToken.test(str);
 
 /**
  * Returns true if the string is a valid NMTokens value.
@@ -56065,7 +56285,7 @@ const nmToken = (str, { xmlVersion = '1.0', asciiOnly = false } = {}) =>
  *   asciiOnly: skip unicode-aware matching, ASCII names only (default false).
  */
 const nmTokens = (str, { xmlVersion = '1.0', asciiOnly = false } = {}) =>
-  getRegexes(xmlVersion, asciiOnly).nmTokens.test(str);
+  typeof str === 'string' && getRegexes(xmlVersion, asciiOnly).nmTokens.test(str);
 
 // ---------------------------------------------------------------------------
 // Memoized validator factory
@@ -56093,6 +56313,9 @@ const nmTokens = (str, { xmlVersion = '1.0', asciiOnly = false } = {}) =>
 
 const PRODUCTIONS = ['name', 'ncName', 'qName', 'nmToken', 'nmTokens'];
 
+// Real tag/attribute vocabularies are short. validate but dont cache
+const MAX_CACHED_LENGTH = 256;
+
 /**
  * Returns a memoized boolean validator function for a single production,
  * with opts fixed at creation time.
@@ -56115,11 +56338,13 @@ const createValidator = (production, { xmlVersion = '1.0', asciiOnly = false, ma
   let cache = new Map();
 
   const validator = (str) => {
+    if (typeof str !== 'string') return false; // never becomes a cache key
+
     const cached = cache.get(str);
     if (cached !== undefined) return cached;
 
     const result = regex.test(str);
-    if (cache.size < maxCacheSize) cache.set(str, result);
+    if (cache.size < maxCacheSize && str.length <= MAX_CACHED_LENGTH) cache.set(str, result);
     return result;
   };
 
@@ -56145,6 +56370,10 @@ const validate = (str, production, { xmlVersion = '1.0', asciiOnly = false } = {
     throw new TypeError(
       `Unknown production "${production}". Must be one of: ${PRODUCTIONS.join(', ')}`
     );
+  }
+
+  if (typeof str !== 'string') {
+    return { valid: false, production, input: str, reason: 'Input must be a string' };
   }
 
   const validators = { name: src_name, ncName, qName, nmToken, nmTokens };
@@ -56247,6 +56476,7 @@ const sanitize = (str, production = 'name', { replacement = '_', asciiOnly = fal
 
   return result || replacement;
 };
+
 ;// CONCATENATED MODULE: ./node_modules/fast-xml-builder/src/orderedJs2Xml.js
 
 
